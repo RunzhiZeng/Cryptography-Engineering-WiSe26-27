@@ -1,0 +1,157 @@
+// Settings and helpers shared by the three programs in src/bin:
+//   gen_cert: generate the certificates (run once, first).
+//   server:   TLS server (run second, in its own terminal).
+//   client:   TLS client (run third, in another terminal).
+
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}; // PemObject: read PEM files.
+use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig};
+use std::error::Error;
+use std::sync::Arc;
+
+pub const ADDRESS: &str = "127.0.0.1:4433"; // The server listens here; the client connects here.
+pub const SERVER_NAME: &str = "localhost"; // The name in the server certificate; the client checks it.
+pub const CA_CERT_FILE: &str = "certs/ca.pem"; // The client trusts this certificate.
+pub const SERVER_CERT_FILE: &str = "certs/server.pem"; // The server sends this certificate.
+pub const SERVER_KEY_FILE: &str = "certs/server.key"; // Only the server reads this secret key.
+
+pub struct GeneratedCertificates {
+    pub ca_cert_pem: String,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+}
+
+// A small hierarchy, like the chain in L5/X509_demo: a self-signed CA signs the server certificate.
+// Both keys are ECDSA P-256 (rcgen's default). The CA's secret key is not returned:
+// after signing the server certificate, this demo no longer needs it.
+pub fn generate_certificates() -> Result<GeneratedCertificates, rcgen::Error> {
+    // (1) The CA: a key pair and a self-signed certificate that may sign other certificates.
+    let ca_key = KeyPair::generate()?;
+    let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Cryptography Engineering Demo CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+    let ca = Issuer::new(ca_params, ca_key);
+
+    // (2) The server: its own key pair, and a certificate for SERVER_NAME signed by the CA.
+    let server_key = KeyPair::generate()?;
+    let mut server_params = CertificateParams::new(vec![SERVER_NAME.to_string()])?; // DNS name in SAN.
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, SERVER_NAME);
+    let server_cert = server_params.signed_by(&server_key, &ca)?;
+
+    Ok(GeneratedCertificates {
+        ca_cert_pem: ca_cert.pem(),
+        server_cert_pem: server_cert.pem(),
+        server_key_pem: server_key.serialize_pem(),
+    })
+}
+
+// Server side: send the certificate, and prove possession of its secret key during the handshake.
+// No client certificate is requested (as for most websites).
+// The config is built once and shared by all connections, hence Arc. builder() uses the ring
+// crypto provider, the only one enabled in Cargo.toml.
+pub fn server_config(
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> Result<Arc<ServerConfig>, Box<dyn Error>> {
+    let mut chain = Vec::new();
+    for certificate in CertificateDer::pem_slice_iter(server_cert_pem.as_bytes()) {
+        chain.push(certificate?);
+    }
+    let key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes())?;
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    Ok(Arc::new(config))
+}
+
+// Client side: trust only the CA certificate. During the handshake, rustls checks that the
+// server's certificate is signed by this CA, is valid now, and names SERVER_NAME.
+pub fn client_config(ca_cert_pem: &str) -> Result<Arc<ClientConfig>, Box<dyn Error>> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(ca_cert_pem.as_bytes())?)?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+// What the handshake agreed on. These are the building blocks from earlier lectures:
+// DH key exchange (L4), AEAD and hash for the record layer and HKDF key schedule (L1-L3).
+pub fn print_handshake_info(connection: &CommonState) {
+    if let Some(version) = connection.protocol_version() {
+        println!("Protocol: {version:?}");
+    }
+    if let Some(group) = connection.negotiated_key_exchange_group() {
+        println!("Key exchange (DH group): {:?}", group.name());
+    }
+    if let Some(suite) = connection.negotiated_cipher_suite() {
+        println!("Cipher suite (AEAD + hash): {:?}", suite.suite());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConnection, ServerConnection, StreamOwned};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    // Server in a thread, client here: handshake over a real TCP socket, then one echo.
+    fn connect(
+        client_trusts: &str,
+        certificates: &GeneratedCertificates,
+    ) -> Result<String, Box<dyn Error>> {
+        let server = server_config(&certificates.server_cert_pem, &certificates.server_key_pem)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?; // Port 0: any free port.
+        let address = listener.local_addr()?;
+        thread::spawn(move || {
+            if let Ok((tcp, _)) = listener.accept() {
+                if let Ok(connection) = ServerConnection::new(server) {
+                    let mut tls = StreamOwned::new(connection, tcp);
+                    let mut line = String::new();
+                    if BufReader::new(&mut tls).read_line(&mut line).is_ok() {
+                        let _ = tls.write_all(format!("echo: {line}").as_bytes());
+                        let _ = tls.flush();
+                    }
+                }
+            }
+        });
+
+        let client = client_config(client_trusts)?;
+        let connection = ClientConnection::new(client, ServerName::try_from(SERVER_NAME)?)?;
+        let mut tls = StreamOwned::new(connection, TcpStream::connect(address)?);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock)?;
+        }
+        tls.write_all(b"hello\n")?;
+        let mut reply = String::new();
+        BufReader::new(&mut tls).read_line(&mut reply)?;
+        Ok(reply)
+    }
+
+    #[test]
+    fn handshake_and_echo() {
+        let certificates = generate_certificates().unwrap();
+        let reply = connect(&certificates.ca_cert_pem, &certificates).unwrap();
+        assert_eq!(reply, "echo: hello\n");
+    }
+
+    #[test]
+    fn client_rejects_a_server_from_another_ca() {
+        let certificates = generate_certificates().unwrap();
+        let other_ca = generate_certificates().unwrap().ca_cert_pem;
+        let error = connect(&other_ca, &certificates).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid peer certificate"),
+            "{error}"
+        );
+    }
+}
